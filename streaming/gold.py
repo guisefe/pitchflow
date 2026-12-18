@@ -47,6 +47,7 @@ def write_xg_timeline(df: DataFrame, batch_id: int, spark: SparkSession) -> None
                 F.sum("xg").alias("xg_batch"),
                 F.count("*").alias("shots_batch"),
             ))
+    xg = xg.withColumn("last_batch_id", F.lit(batch_id).cast("long"))
     if xg.isEmpty():
         return
 
@@ -58,11 +59,13 @@ def write_xg_timeline(df: DataFrame, batch_id: int, spark: SparkSession) -> None
 
     (DeltaTable.forPath(spark, GOLD_XG).alias("t")
         .merge(xg.alias("s"), "t.team_name=s.team_name AND t.minute=s.minute")
-        .whenMatchedUpdate(set={
+        .whenMatchedUpdate(condition="s.last_batch_id > t.last_batch_id", set={
+            "last_batch_id": "s.last_batch_id",
             "xg_total": "t.xg_total + s.xg_batch",
             "shots_total": "t.shots_total + s.shots_batch",
         })
         .whenNotMatchedInsert(values={
+            "last_batch_id": "s.last_batch_id",
             "team_name": "s.team_name",
             "minute": "s.minute",
             "xg_total": "s.xg_batch",
@@ -78,6 +81,7 @@ def write_match_state(df: DataFrame, batch_id: int, spark: SparkSession) -> None
         F.sum("xg").alias("batch_xg"),
         F.max("minute").alias("latest_minute"),
     )
+    sb = sb.withColumn("last_batch_id", F.lit(batch_id).cast("long"))
     if sb.isEmpty():
         return
 
@@ -86,19 +90,21 @@ def write_match_state(df: DataFrame, batch_id: int, spark: SparkSession) -> None
             F.col("team_name"),
             F.col("batch_goals").alias("goals"),
             F.col("batch_xg").alias("xg_total"),
-            F.col("latest_minute"),
+            F.col("latest_minute"), "last_batch_id",
             F.lit(0.5).alias("win_probability"),
          ).write.format("delta").save(GOLD_STATE))
         return
 
     (DeltaTable.forPath(spark, GOLD_STATE).alias("t")
         .merge(sb.alias("s"), "t.team_name=s.team_name")
-        .whenMatchedUpdate(set={
+        .whenMatchedUpdate(condition="s.last_batch_id > t.last_batch_id", set={
+            "last_batch_id": "s.last_batch_id",
             "goals": "t.goals + s.batch_goals",
             "xg_total": "t.xg_total + s.batch_xg",
-            "latest_minute": "s.latest_minute",
+            "latest_minute": "greatest(t.latest_minute, s.latest_minute)",
         })
         .whenNotMatchedInsert(values={
+            "last_batch_id": "s.last_batch_id",
             "team_name": "s.team_name",
             "goals": "s.batch_goals",
             "xg_total": "s.batch_xg",
@@ -114,7 +120,7 @@ def write_match_state(df: DataFrame, batch_id: int, spark: SparkSession) -> None
         p1 = win_probability(
             int(rows[t1]["goals"] - rows[t2]["goals"]),
             float(rows[t1]["xg_total"] - rows[t2]["xg_total"]),
-            max(0, 90 - int(rows[t1]["latest_minute"])),
+            max(0, 90 - max(int(r["latest_minute"]) for r in rows.values())),
         )
         (DeltaTable.forPath(spark, GOLD_STATE).alias("t")
             .merge(

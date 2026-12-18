@@ -19,17 +19,15 @@ It runs locally with Docker Compose or one-click in GitHub Codespaces. No cloud 
 
 ---
 
-## Por que esse projeto
+## Replay correctness
 
-A maioria dos portfólios de engenharia de dados é batch — jobs agendados sobre tabelas finitas. Streaming é o que separa o nível pleno do sênior, e a curva é mais íngreme justamente porque o dado nunca para: é preciso raciocinar sobre *quando* é "agora", lidar com eventos atrasados e manter agregações com estado sem reler tudo.
+One recorded match is replayed through Redpanda. Replay speed controls the producer clock. It does not measure sustainable throughput. The default fixture contains 4,407 source events. See [dataset and assumptions](docs/PROJECT.md).
 
-Esse projeto foi construído pra demonstrar essas habilidades de ponta a ponta — com a mesma stack que uso no Databricks (Spark + Delta + Medallion), aplicada à sua forma mais difícil: stream contínuo em vez de batch.
+The [integration check](integration/test_replay.py) simulates interruption between the timeline and match-state writes, retries a batch, then submits a late goal. Expected final state: 3 goals, 0.75 xG, latest minute 12. Run `python -m pytest integration -v` with Java 17, PySpark 3.5.1, delta-spark 3.2.0 and Maven access.
 
-**Decisão de domínio.** Dados de futebol em tempo real costumam ser pagos. O [StatsBomb Open Data](https://github.com/statsbomb/open-data) publica eventos profissionais gratuitamente — cada passe, condução e chute, com xG e coordenadas. É o dataset que a comunidade de football analytics usa de verdade. Usar ele transmite familiaridade com o ecossistema, não só com a tecnologia.
+Each affected Gold row records the most recent batch in its Delta transaction. This requires one ordered writer, one match and a stable checkpoint lineage. The tables are independently updated and readers may see partial progress. Win probability is a 90-minute heuristic.
 
-**Decisão de arquitetura.** Como dados *live* são pagos, faço o replay de uma partida real em ordem de relógio de jogo a velocidade configurável (60×, por padrão — uma partida de 90 minutos streama em ~90 segundos). Replay não é workaround: é um pattern legítimo de produção (é como se faz backfill e reprocessamento em sistemas de streaming), e torna o pipeline determinístico e reproduzível.
-
----
+**Upgrade from earlier versions:** use fresh LAKEHOUSE_DIR and CHECKPOINT_DIR paths together and replay the source match. Existing aggregates lack last_batch_id. Do not reuse old tables after resetting checkpoints.
 
 ## Arquitetura
 
@@ -175,7 +173,7 @@ Mas o aprendizado é maior que a linha. Por que não filtrei pelo *tipo* do chut
 
 Depois da correção, o placar foi 3-3 e o xG da Argentina caiu de 5.89 para 2.76 — próximo do valor reportado pela literatura analítica para aquela final. A win probability ficou em 50%, o que à primeira vista parecia bug. Não era: empate técnico, sem tempo restante. O modelo está sendo brutalmente honesto — *não posso prever um shootout. Isso seria outro modelo, com features diferentes.*
 
-Esse é o tipo de raciocínio que defendo numa entrevista.
+
 
 ---
 
@@ -186,7 +184,7 @@ Esse é o tipo de raciocínio que defendo numa entrevista.
 | **Event replay** | `producer/replay.py` | Substitui dados live pagos; também é pattern real de backfill em produção |
 | **Checkpoint** | `streaming/bronze.py` | Job restart retoma exatamente onde parou — sem perda nem duplicação |
 | **Watermark** | `streaming/silver.py` | Limita o estado de dedup em memória; sem ele, o state cresce indefinidamente |
-| **Dedup stateful** | `streaming/silver.py` | `dropDuplicates(["event_id"])` com watermark — exactly-once no Silver |
+| **Dedup stateful** | `streaming/silver.py` | `dropDuplicates(["event_id"])` com watermark |
 | **Idempotência Delta** | `streaming/silver.py` | `txnAppId + txnVersion` — replay do mesmo `batch_id` é no-op |
 | **foreachBatch + MERGE** | `streaming/gold.py` | Único caminho oficial pra upsert em streaming com Delta |
 | **Running state** | `streaming/gold.py` | xG acumula por time/minuto sem reler tudo — coração do streaming |
